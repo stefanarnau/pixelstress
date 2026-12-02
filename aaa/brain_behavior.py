@@ -3,322 +3,245 @@ from pathlib import Path
 import h5py
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.formula.api as smf
+from scipy.stats import pearsonr
 
-# ------------------------------------------------------------
-# Settings
-# ------------------------------------------------------------
 PATH_IN = Path("/mnt/data_dump/pixelstress/3_trial_data/")
 
-FILE_EEG = PATH_IN / "trial_level_eeg.h5"
-FILE_METADATA = PATH_IN / "trial_level_metadata.csv"
-
-CNV_CHANNELS = ["Cz", "FCz", "C1", "C2", "CPz"]
-CNV_WINDOW = (-0.1, 0.0)
-
-THETA_CHANNELS = ["FCz", "FC1", "FC2", "Cz", "C1", "C2"]
-THETA_WINDOW = (0.1, 0.3)
-
-BASELINE_WINDOW = (-1.8, -1.4)
-
-# ------------------------------------------------------------
-# Load metadata
-# ------------------------------------------------------------
-df = pd.read_csv(FILE_METADATA)
-
-participant_ids = df["id"].to_numpy()
-
-# ------------------------------------------------------------
-# Helper: read selected channels and time samples
-# ------------------------------------------------------------
-def read_roi(dataset, channels, times, roi, window,
-             include_endpoint=True):
-
-    channel_idx = np.array([
-        np.where(channels == ch)[0][0]
-        for ch in roi
-    ])
-
-    if include_endpoint:
-        time_idx = np.where(
-            (times >= window[0]) &
-            (times <= window[1])
-        )[0]
-    else:
-        time_idx = np.where(
-            (times >= window[0]) &
-            (times < window[1])
-        )[0]
-
-    assert len(time_idx) > 0, f"Empty window: {window}"
-
-    # Sort channel indices for h5py
-    read_order = np.argsort(channel_idx)
-    restore_order = np.argsort(read_order)
-
-    start = time_idx.min()
-    stop = time_idx.max() + 1
-
-    data = np.asarray(
-        dataset[:, channel_idx[read_order], start:stop],
-        dtype=np.float64
-    )
-
-    return data[:, restore_order, :][:, :, time_idx - start]
+df = pd.read_csv(PATH_IN / "trial_level_metadata.csv")
 
 
 # ------------------------------------------------------------
 # Extract EEG measures
 # ------------------------------------------------------------
-with h5py.File(FILE_EEG, "r") as h5:
+with h5py.File(PATH_IN / "trial_level_eeg.h5", "r") as h5:
 
     times = h5["times"][:]
     channels = np.asarray(h5["channels"].asstr()[:])
 
-    assert h5["erp"].shape[0] == len(df)
-    assert h5["theta"].shape[0] == len(df)
+    def read_roi(key, roi, window):
+        ch_idx = sorted(np.where(channels == ch)[0][0] for ch in roi)
+        t_idx = np.where(
+            (times >= window[0]) & (times <= window[1])
+        )[0]
 
-    # CNV
-    cnv_data = read_roi(
-        h5["erp"],
-        channels,
-        times,
-        CNV_CHANNELS,
-        CNV_WINDOW
-    )
+        return np.asarray(
+            h5[key][:, ch_idx, t_idx[0]:t_idx[-1] + 1],
+            dtype=np.float64
+        )
 
-    df["cnv"] = cnv_data.mean(axis=(1, 2))
+    df["cnv"] = read_roi(
+        "erp",
+        ["Cz", "FCz", "C1", "C2", "CPz"],
+        (-0.1, 0.0)
+    ).mean(axis=(1, 2))
 
-    # Theta: analysis window
-    theta_data = read_roi(
-        h5["theta"],
-        channels,
-        times,
-        THETA_CHANNELS,
-        THETA_WINDOW
-    )
-
-    # Theta: baseline window
-    theta_baseline = read_roi(
-        h5["theta"],
-        channels,
-        times,
-        THETA_CHANNELS,
-        BASELINE_WINDOW,
-        include_endpoint=False
-    )
-
-# ------------------------------------------------------------
-# Theta baseline correction
-# ------------------------------------------------------------
-theta_log = 10 * np.log10(theta_data)
-baseline_log = 10 * np.log10(theta_baseline)
-
-for participant in np.unique(participant_ids):
-
-    mask = participant_ids == participant
-
-    # Participant-specific baseline per channel
-    reference = baseline_log[mask].mean(axis=(0, 2))
-
-    theta_log[mask] -= reference[None, :, None]
-
-df["theta"] = theta_log.mean(axis=(1, 2))
-
-# Release intermediate arrays
-del cnv_data, theta_data, theta_baseline
-del theta_log, baseline_log
+    df["theta"] = (
+        10 * np.log10(read_roi(
+            "theta",
+            ["FCz", "FC1", "FC2", "Cz", "C1", "C2"],
+            (0.1, 0.3)
+        ))
+    ).mean(axis=(1, 2))
 
 
 # ------------------------------------------------------------
-# Experimental predictors
+# Prepare predictors
 # ------------------------------------------------------------
-df["experimental"] = (
-    df["group"] == "experimental"
-).astype(int)
-
 for col in ["feedback", "sequence_difficulty"]:
-    df[col] = pd.to_numeric(df[col], errors="coerce")
     df[f"{col}_c"] = df[col] - df[col].mean()
 
 df["feedback2_c"] = df["feedback_c"] ** 2
 
-df["sequence_uid"] = (
-    df["id"].astype(str)
-    + "_b" + df["block_nr"].astype(str)
-    + "_s" + df["sequence_nr"].astype(str)
-)
+for col in ["cnv", "theta"]:
+    df[f"{col}_z"] = df.groupby("id")[col].transform(
+        lambda x: (x - x.mean()) / x.std(ddof=0)
+    )
 
-# ------------------------------------------------------------
-# Within-participant EEG standardization
-# ------------------------------------------------------------
-def within_zscore(x):
-    return (x - x.mean()) / x.std(ddof=0)
-
-df["cnv_z"] = df.groupby("id")["cnv"].transform(
-    within_zscore
-)
-
-df["theta_z"] = df.groupby("id")["theta"].transform(
-    within_zscore
-)
-
-# Reverse CNV polarity:
-# Higher values indicate greater CNV negativity
 df["cnv_z"] *= -1
 
 
-import statsmodels.formula.api as smf
+# ------------------------------------------------------------
+# Participant-specific quadratic effects
+# ------------------------------------------------------------
+predictors = "feedback_c + feedback2_c + sequence_difficulty_c"
+
+rows = []
+
+for participant, sub in df.groupby("id"):
+
+    rt_sub = sub.loc[
+        (sub["accuracy"] == 1)
+        & sub["rt"].between(150, 1200)
+    ]
+
+    rows.append({
+        "id": participant,
+        "group": sub["group"].iloc[0],
+
+        "cnv_quad": -smf.ols(
+            f"cnv_z ~ {predictors}", data=sub
+        ).fit().params["feedback2_c"],
+
+        "theta_quad": -smf.ols(
+            f"theta_z ~ {predictors}", data=sub
+        ).fit().params["feedback2_c"],
+
+        "rt_quad": smf.ols(
+            f"rt ~ {predictors}", data=rt_sub
+        ).fit().params["feedback2_c"]
+    })
+
+coef_df = pd.DataFrame(rows)
+
 
 # ------------------------------------------------------------
-# Select valid RT trials
+# Three-panel figure
 # ------------------------------------------------------------
-rt_df = df.loc[
-    (df["accuracy"] == 1)
-    & np.isfinite(df["rt"])
-    & (df["rt"] >= 150)
-    & (df["rt"] <= 1200)
-].copy().reset_index(drop=True)
-
-print(f"Participants: {rt_df['id'].nunique()}")
-print(f"Trials:       {len(rt_df)}")
-
-# ------------------------------------------------------------
-# Model A: General brain–behavior relationships
-# ------------------------------------------------------------
-formula_a = (
-    "rt ~ cnv_z + theta_z"
-    " + sequence_difficulty_c + experimental"
-)
-
-# ------------------------------------------------------------
-# Model B: Brain–behavior relationships adjusted for feedback
-# ------------------------------------------------------------
-formula_b = (
-    "rt ~ cnv_z + theta_z"
-    " + sequence_difficulty_c"
-    " + experimental * (feedback_c + feedback2_c)"
-)
-
-# ------------------------------------------------------------
-# Fit models
-# ------------------------------------------------------------
-results = {}
-
-rt_df["rt_s"] = rt_df["rt"] / 1000
-
-results = {}
-
-for name, formula in [
-    ("general", formula_a),
-    ("feedback_adjusted", formula_b)
-]:
-    formula_s = formula.replace("rt ~", "rt_s ~", 1)
-
-    model = smf.mixedlm(
-        formula=formula_s,
-        data=rt_df,
-        groups=rt_df["id"],
-        re_formula="1 + cnv_z + theta_z"
-    )
-
-    results[name] = model.fit(
-        reml=False,
-        method="bfgs",
-        maxiter=5000
-    )
-
-    print(f"\n{name}")
-    print(results[name].summary())
-    print(f"Converged: {results[name].converged}")
-
-    print("\nRandom-effects SDs (ms):")
-    print(
-        np.sqrt(np.diag(results[name].cov_re)) * 1000
-    )
-    
-formula_c = (
-    "rt_s ~ cnv_z + theta_z"
-    " + sequence_difficulty_c"
-    " + experimental * (feedback_c + feedback2_c)"
-    " + experimental:cnv_z"
-    " + experimental:theta_z"
-)
-
-model_c = smf.mixedlm(
-    formula=formula_c,
-    data=rt_df,
-    groups=rt_df["id"],
-    re_formula="1 + cnv_z + theta_z"
-)
-
-result_c = model_c.fit(
-    reml=False,
-    method="bfgs",
-    maxiter=5000
-)
-
-print(result_c.summary())
-print(f"Converged: {result_c.converged}")
-
-
-from scipy.stats import norm
-
-def test_contrast(result, weights, label):
-
-    names = result.fe_params.index
-
-    c = np.array([
-        weights.get(name, 0.0) for name in names
-    ])
-
-    beta = result.fe_params.to_numpy()
-    cov = result.cov_params().loc[names, names].to_numpy()
-
-    estimate = c @ beta
-    se = np.sqrt(c @ cov @ c)
-    z = estimate / se
-
-    return {
-        "effect": label,
-        "b_ms": estimate * 1000,
-        "se_ms": se * 1000,
-        "z": z,
-        "p": 2 * norm.sf(abs(z)),
-        "ci_low_ms": (estimate - 1.96 * se) * 1000,
-        "ci_high_ms": (estimate + 1.96 * se) * 1000
-    }
-
-
-contrasts = {
-    "CNV: control": {
-        "cnv_z": 1
-    },
-    "CNV: experimental": {
-        "cnv_z": 1,
-        "experimental:cnv_z": 1
-    },
-    "Theta: control": {
-        "theta_z": 1
-    },
-    "Theta: experimental": {
-        "theta_z": 1,
-        "experimental:theta_z": 1
-    },
-    "CNV: group difference": {
-        "experimental:cnv_z": 1
-    },
-    "Theta: group difference": {
-        "experimental:theta_z": 1
-    },
-    "Differential group modulation": {
-        "experimental:cnv_z": 1,
-        "experimental:theta_z": -1
-    }
+colors = {
+    "control": "#526B80",
+    "experimental": "#BD587A"
 }
 
-contrast_df = pd.DataFrame([
-    test_contrast(result_c, weights, label)
-    for label, weights in contrasts.items()
+panels = [
+    ("cnv_quad", "theta_quad", "CNV", "Theta", "A  CNV vs. theta"),
+    ("cnv_quad", "rt_quad", "CNV", "RT", "B  CNV vs. RT"),
+    ("theta_quad", "rt_quad", "Theta", "RT", "C  Theta vs. RT")
+]
+
+eeg_lim = np.abs(
+    coef_df[["cnv_quad", "theta_quad"]].to_numpy()
+).max() * 1.15
+
+rt_lim = np.abs(coef_df["rt_quad"]).max() * 1.15
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+for ax, (x, y, xlabel, ylabel, title) in zip(axes, panels):
+
+    ax.axhline(0, color="0.6", lw=0.8)
+    ax.axvline(0, color="0.6", lw=0.8)
+
+    if y == "theta_quad":
+        ax.plot(
+            [-eeg_lim, eeg_lim], [-eeg_lim, eeg_lim],
+            color="0.75", ls="--", lw=0.8
+        )
+
+    print(f"\n{title}")
+
+    for group, sub in coef_df.groupby("group"):
+
+        color = colors[group]
+        r, p = pearsonr(sub[x], sub[y])
+
+        print(
+            f"{group}: r = {r:.3f}, "
+            f"r² = {r**2:.3f}, p = {p:.4f}"
+        )
+
+        ax.scatter(
+            sub[x], sub[y],
+            s=40, color=color, alpha=0.65,
+            edgecolors="none",
+            label=f"{group.capitalize()} (r = {r:.2f})"
+        )
+
+        ax.scatter(
+            sub[x].mean(), sub[y].mean(),
+            s=140, marker="D", color=color,
+            edgecolors="black", linewidths=1,
+            zorder=5
+        )
+
+    ylim = rt_lim if y == "rt_quad" else eeg_lim
+
+    ax.set(
+        xlim=(-eeg_lim, eeg_lim),
+        ylim=(-ylim, ylim),
+        xlabel=f"{xlabel} quadratic effect",
+        ylabel=f"{ylabel} quadratic effect"
+               + (" (ms)" if y == "rt_quad" else "")
+    )
+
+    ax.set_title(title, loc="left", fontweight="bold")
+    ax.set_box_aspect(1)
+    ax.legend(frameon=False, loc="upper left")
+    ax.spines[["top", "right"]].set_visible(False)
+
+fig.tight_layout(w_pad=2.5)
+plt.show()
+
+
+# ------------------------------------------------------------
+# Bootstrap group differences in brain–behavior correlations
+# ------------------------------------------------------------
+cols = ["cnv_quad", "theta_quad", "rt_quad"]
+
+ctrl = coef_df.loc[
+    coef_df["group"] == "control", cols
+].to_numpy()
+
+exp = coef_df.loc[
+    coef_df["group"] == "experimental", cols
+].to_numpy()
+
+
+def get_effects(ctrl, exp):
+
+    rc = np.corrcoef(ctrl, rowvar=False)
+    re = np.corrcoef(exp, rowvar=False)
+
+    cnv_ctrl = rc[0, 2]
+    theta_ctrl = rc[1, 2]
+
+    cnv_exp = re[0, 2]
+    theta_exp = re[1, 2]
+
+    delta_cnv = cnv_exp - cnv_ctrl
+    delta_theta = theta_exp - theta_ctrl
+
+    return np.array([
+        cnv_ctrl,
+        theta_ctrl,
+        cnv_exp,
+        theta_exp,
+        delta_cnv,
+        delta_theta,
+        delta_theta - delta_cnv
+    ])
+
+
+observed = get_effects(ctrl, exp)
+
+rng = np.random.default_rng(42)
+n_boot = 10000
+
+boot = np.array([
+    get_effects(
+        ctrl[rng.integers(len(ctrl), size=len(ctrl))],
+        exp[rng.integers(len(exp), size=len(exp))]
+    )
+    for _ in range(n_boot)
 ])
 
-print(contrast_df.round(4).to_string(index=False))
+ci = np.percentile(boot, [2.5, 97.5], axis=0)
+
+summary = pd.DataFrame({
+    "effect": [
+        "CNV–RT: control",
+        "Theta–RT: control",
+        "CNV–RT: experimental",
+        "Theta–RT: experimental",
+        "CNV–RT: group difference",
+        "Theta–RT: group difference",
+        "Crossover contrast"
+    ],
+    "estimate": observed,
+    "CI_low": ci[0],
+    "CI_high": ci[1]
+})
+
+print("\nBootstrap results:")
+print(summary.round(3).to_string(index=False))
